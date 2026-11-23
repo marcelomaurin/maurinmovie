@@ -152,7 +152,7 @@ procedure MmpPrepareTabSheet(Tab: TControl);
 implementation
 
 uses
-  {$IFDEF WINDOWS}Windows{$ELSE}BaseUnix, Unix{$ENDIF}, LCLIntf;
+  {$IFDEF WINDOWS}Windows{$ELSE}BaseUnix, Unix{$ENDIF}, LCLIntf, Types;
 
 function MmpOpenMedia(const FileName, Player: string): Boolean;
 var P: TProcess;
@@ -1322,7 +1322,7 @@ begin
       ArchivePath := IncludeTrailingPathDelimiter(ProdRoot) + 'shared' + PathDelim +
         'events' + PathDelim + 'archive' + PathDelim + ExtractFileName(EventFile);
       Result := AtomicWriteTextFile(ArchivePath, EvtObj.FormatJSON, False);
-      if Result then DeleteFile(EventFile);
+      if Result then SysUtils.DeleteFile(EventFile);
     end
     else
       Result := AtomicWriteTextFile(EventFile, EvtObj.FormatJSON, False);
@@ -1347,7 +1347,7 @@ begin
         Files.Add(Dir + SR.Name);
     until FindNext(SR) <> 0;
   finally
-    FindClose(SR);
+    SysUtils.FindClose(SR);
   end;
 end;
 
@@ -1398,10 +1398,10 @@ begin
         if (SR.Attr and faDirectory) <> 0 then
           DeleteTreeSafe(Path)
         else
-          DeleteFile(Path);
+          SysUtils.DeleteFile(Path);
       until FindNext(SR) <> 0;
     finally
-      FindClose(SR);
+      SysUtils.FindClose(SR);
     end;
   end;
   RemoveDir(Dir);
@@ -1520,7 +1520,7 @@ var
 begin
   if (C = nil) or (C.Parent = nil) or (C.Align = alNone) or (C.Align = alCustom) then Exit;
   P := C.Parent;
-  R := Rect(0, 0, P.ClientWidth, P.ClientHeight);
+  R := Types.Rect(0, 0, P.ClientWidth, P.ClientHeight);
   for I := 0 to P.ControlCount - 1 do
   begin
     Sib := P.Controls[I];

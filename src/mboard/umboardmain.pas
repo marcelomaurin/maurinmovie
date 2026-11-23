@@ -5,7 +5,7 @@ unit umboardmain;
 interface
 
 uses
-  Classes, SysUtils, Forms, Controls, Graphics, Dialogs, StdCtrls, ExtCtrls,
+  Classes, SysUtils, Math, Types, Forms, Controls, Graphics, Dialogs, StdCtrls, ExtCtrls,
   ComCtrls, Grids, fpjson, jsonparser, imagefilters,
   mmpcommon, ummpprotocol, ummpappbase, ummpaibridge;
 
@@ -38,6 +38,20 @@ type
     Segments: array of TBoardSegment;
   end;
 
+  TScriptScene = record
+    SceneId: string;
+    OrderIdx: Integer;
+    Heading: string;
+    DurationSec: Integer;
+    DialogueText: string;
+    ActionText: string;
+    DirectionNotes: string;
+    Location: string;
+    TimeOfDay: string;
+    Mood: string;
+  end;
+  TScriptScenes = array of TScriptScene;
+
   TMboardMainForm = class(TForm)
   private
     FAi: TMmpAiBridge;
@@ -50,6 +64,8 @@ type
     FScriptRevId: string;
     FVisualRevId: string;
     FBoards: array of TSceneBoard;
+    FScriptScenes: TScriptScenes;
+    FBoardIndexByRow: array of Integer;
     FSelectedBoard: Integer;
 
     FHeaderProdLabel: TLabel;
@@ -58,29 +74,41 @@ type
     FSegmentsGrid: TStringGrid;
     FOpenImg: TImage;
     FCloseImg: TImage;
+    FOpenFrameLabel: TLabel;
+    FCloseFrameLabel: TLabel;
     FDurEdit: TEdit;
     FDialogueMemo: TMemo;
     FNotesMemo: TMemo;
     FLogMemo: TMemo;
     FStatusLabel: TLabel;
+    FBtnApply: TButton;
+    FBtnApprove: TButton;
+    FBtnSubdiv: TButton;
 
     FHeadlessError: string;
     procedure BuildUI;
     procedure LogMsg(const Msg: string);
     procedure Notify(const Msg: string; Kind: TMsgDlgType);
-    procedure SaveBoardsDraft;
+    function SaveBoardsDraft: Boolean;
     procedure RefreshSourceProjects;
     procedure LoadProductionAndRevision(const ProdRoot, ProjId, RevId: string);
     procedure LoadBoardsFromRevision(const RevId: string);
-    procedure RefreshBoardsGrid;
-    procedure RefreshSelectedBoard;
+    function ScriptFilePath: string;
+    function ReadScriptScenes(out Scenes: TScriptScenes; out ErrMsg: string): Boolean;
+    function ReadVisualEntities(const Rev: TMmpRevisionInfo): TJSONObject;
+    function BuildSceneReferenceSheet(const SceneId: string;
+      const VisualRev: TMmpRevisionInfo; Entities: TJSONArray;
+      const OutputFile: string; out ReferenceNotes: string): Boolean;
+    procedure GenerateSceneImage(const Scene: TScriptScene;
+      const VisualRev: TMmpRevisionInfo; Entities: TJSONArray);
+    procedure RefreshBoardsGrid(KeepSelection: Boolean = True);
+    procedure RefreshSelectedBoard(SceneRow: Integer);
     procedure RefreshSegmentsGrid;
     function BoardsToJson: string;
     function AllBoardsApproved: Boolean;
     function BuildCascadeOperations(out OpsJson, AffectedCsv: string): Integer;
     procedure SaveRevision(const NewState, ChangeEventId: string);
 
-    procedure OnOpenProdClick(Sender: TObject);
     procedure OnAiConfigClick(Sender: TObject);
     procedure OnGenerateFromSourcesClick(Sender: TObject);
     procedure OnSubdivideClick(Sender: TObject);
@@ -141,7 +169,7 @@ var
   Head, Sidebar, Bottom, DetailPanel: TPanel;
   PC: TPageControl;
   TabBoard, TabSegs, TabLog: TTabSheet;
-  BtnOpen, BtnAiCfg, BtnGen, BtnSubdiv, BtnApply, BtnApprove, BtnPublish, BtnCascade: TButton;
+  BtnAiCfg, BtnGen, BtnPublish, BtnCascade: TButton;
   L: TLabel;
 begin
   Head := TPanel.Create(Self);
@@ -213,36 +241,30 @@ begin
   Sidebar.Color := $00EFEFEF;
   Sidebar.ParentBackground := False;
 
-  BtnOpen := TButton.Create(Self);
-  BtnOpen.Parent := Sidebar;
-  BtnOpen.Caption := 'Abrir producao...';
-  BtnOpen.SetBounds(12, 14, 231, 34);
-  BtnOpen.OnClick := @OnOpenProdClick;
-
   BtnGen := TButton.Create(Self);
   BtnGen.Parent := Sidebar;
   BtnGen.Caption := 'Etapa 1: Gerar Storyboard';
-  BtnGen.SetBounds(12, 58, 231, 34);
+  BtnGen.SetBounds(12, 14, 231, 34);
   BtnGen.OnClick := @OnGenerateFromSourcesClick;
 
-  BtnSubdiv := TButton.Create(Self);
-  BtnSubdiv.Parent := Sidebar;
-  BtnSubdiv.Caption := 'Etapa 2: Subdividir Cena...';
-  BtnSubdiv.SetBounds(12, 100, 231, 34);
-  BtnSubdiv.OnClick := @OnSubdivideClick;
+  FBtnSubdiv := TButton.Create(Self);
+  FBtnSubdiv.Parent := Sidebar;
+  FBtnSubdiv.Caption := 'Etapa 2: Subdividir Cena...';
+  FBtnSubdiv.SetBounds(12, 58, 231, 34);
+  FBtnSubdiv.OnClick := @OnSubdivideClick;
 
-  BtnApprove := TButton.Create(Self);
-  BtnApprove.Parent := Sidebar;
-  BtnApprove.Caption := 'Aprovar Cena Selecionada';
-  BtnApprove.SetBounds(12, 142, 231, 34);
-  BtnApprove.OnClick := @OnApproveBoardClick;
+  FBtnApprove := TButton.Create(Self);
+  FBtnApprove.Parent := Sidebar;
+  FBtnApprove.Caption := 'Aprovar Cena Selecionada';
+  FBtnApprove.SetBounds(12, 100, 231, 34);
+  FBtnApprove.OnClick := @OnApproveBoardClick;
 
   L := TLabel.Create(Self);
   L.Parent := Sidebar;
   L.WordWrap := True;
   L.Caption := 'Regra de continuidade:' + LineEnding +
     'O quadro final do segmento i referencia exatamente o mesmo asset_id do quadro inicial do segmento i+1.';
-  L.SetBounds(12, 196, 231, 74);
+  L.SetBounds(12, 154, 231, 74);
 
   PC := TPageControl.Create(Self);
   PC.Parent := Self;
@@ -261,39 +283,44 @@ begin
   FBoardsGrid.ColCount := 6;
   FBoardsGrid.RowCount := 2;
   FBoardsGrid.Options := FBoardsGrid.Options + [goRowSelect, goColSizing];
-  FBoardsGrid.Cells[0, 0] := 'Board ID';
-  FBoardsGrid.Cells[1, 0] := 'Cena ID';
-  FBoardsGrid.Cells[2, 0] := 'Cabecalho';
-  FBoardsGrid.Cells[3, 0] := 'Dur (s)';
-  FBoardsGrid.Cells[4, 0] := 'Segmentos';
-  FBoardsGrid.Cells[5, 0] := 'Status';
-  FBoardsGrid.ColWidths[0] := 125;
-  FBoardsGrid.ColWidths[1] := 115;
-  FBoardsGrid.ColWidths[2] := 260;
-  FBoardsGrid.ColWidths[3] := 70;
-  FBoardsGrid.ColWidths[4] := 85;
-  FBoardsGrid.ColWidths[5] := 105;
-  FBoardsGrid.OnSelection := @OnBoardsGridSelection;
+  FBoardsGrid.Cells[0, 0] := 'Cena ID';
+  FBoardsGrid.Cells[1, 0] := 'Cabecalho';
+  FBoardsGrid.Cells[2, 0] := 'Dur (s)';
+  FBoardsGrid.Cells[3, 0] := 'Segmentos';
+  FBoardsGrid.Cells[4, 0] := 'Status';
+  FBoardsGrid.Cells[5, 0] := 'Board ID';
+  FBoardsGrid.ColWidths[0] := 178;
+  FBoardsGrid.ColWidths[1] := 275;
+  FBoardsGrid.ColWidths[2] := 70;
+  FBoardsGrid.ColWidths[3] := 85;
+  FBoardsGrid.ColWidths[4] := 105;
+  FBoardsGrid.ColWidths[5] := 178;
 
   DetailPanel := TPanel.Create(Self);
   DetailPanel.Parent := TabBoard;
   DetailPanel.Align := alClient; MmpPrepareAligned(DetailPanel);
   DetailPanel.BevelOuter := bvNone;
 
-  L := TLabel.Create(Self); L.Parent := DetailPanel; L.Caption := 'Quadro Inicial:'; L.Font.Style := [fsBold]; L.SetBounds(12, 8, 150, 18);
+  FOpenFrameLabel := TLabel.Create(Self);
+  FOpenFrameLabel.Parent := DetailPanel;
+  FOpenFrameLabel.Font.Style := [fsBold];
+  FOpenFrameLabel.SetBounds(12, 8, 270, 18);
   FOpenImg := TImage.Create(Self); FOpenImg.Parent := DetailPanel; FOpenImg.Stretch := True; FOpenImg.Proportional := True;
   FOpenImg.SetBounds(12, 28, 280, 160);
 
-  L := TLabel.Create(Self); L.Parent := DetailPanel; L.Caption := 'Quadro Final:'; L.Font.Style := [fsBold]; L.SetBounds(308, 8, 150, 18);
+  FCloseFrameLabel := TLabel.Create(Self);
+  FCloseFrameLabel.Parent := DetailPanel;
+  FCloseFrameLabel.Font.Style := [fsBold];
+  FCloseFrameLabel.SetBounds(308, 8, 270, 18);
   FCloseImg := TImage.Create(Self); FCloseImg.Parent := DetailPanel; FCloseImg.Stretch := True; FCloseImg.Proportional := True;
   FCloseImg.SetBounds(308, 28, 280, 160);
 
   L := TLabel.Create(Self); L.Parent := DetailPanel; L.Caption := 'Duracao (s):'; L.SetBounds(604, 10, 90, 18);
   FDurEdit := TEdit.Create(Self); FDurEdit.Parent := DetailPanel; FDurEdit.SetBounds(696, 6, 80, 24);
 
-  BtnApply := TButton.Create(Self); BtnApply.Parent := DetailPanel;
-  BtnApply.Caption := 'Salvar Ajuste (Rascunho)'; BtnApply.SetBounds(604, 40, 190, 30);
-  BtnApply.OnClick := @OnApplyEditClick;
+  FBtnApply := TButton.Create(Self); FBtnApply.Parent := DetailPanel;
+  FBtnApply.Caption := 'Salvar Ajuste (Rascunho)'; FBtnApply.SetBounds(604, 40, 190, 30);
+  FBtnApply.OnClick := @OnApplyEditClick;
 
   L := TLabel.Create(Self); L.Parent := DetailPanel; L.Caption := 'Falas / Acao da cena:'; L.SetBounds(12, 198, 200, 18);
   FDialogueMemo := TMemo.Create(Self); FDialogueMemo.Parent := DetailPanel;
@@ -329,6 +356,9 @@ begin
   FLogMemo.Align := alClient; MmpPrepareAligned(FLogMemo);
   FLogMemo.ReadOnly := True;
   FLogMemo.ScrollBars := ssBoth;
+
+  FBoardsGrid.OnSelection := @OnBoardsGridSelection;
+  RefreshSelectedBoard(0);
 end;
 
 procedure TMboardMainForm.LogMsg(const Msg: string);
@@ -343,8 +373,11 @@ end;
 
 procedure TMboardMainForm.LoadProductionAndRevision(const ProdRoot, ProjId, RevId: string);
 var
-  ErrMsg: string;
+  ErrMsg, PreviousRoot, PreviousProjectId: string;
+  ScriptLoaded: Boolean;
 begin
+  PreviousRoot := FProd.RootDir;
+  PreviousProjectId := FProj.ProjectId;
   if not ResolveAppProject(ProdRoot, 3, ProjId, RevId, FProd, FProj,
     FProjectDir, FCurrentRevId, ErrMsg) then
   begin
@@ -362,9 +395,76 @@ begin
   FHeaderSourceLabel.Caption := Format('Fontes: MScript (%s) | MVisual (%s) | MBoard: %s',
     [FScriptRevId, FVisualRevId, FCurrentRevId]);
 
+  ScriptLoaded := ReadScriptScenes(FScriptScenes, ErrMsg);
   LoadBoardsFromRevision(FCurrentRevId);
-  RefreshBoardsGrid;
-  LogMsg('Producao carregada em MBoard.');
+  RefreshBoardsGrid(SameFileName(PreviousRoot, FProd.RootDir) and
+    SameText(PreviousProjectId, FProj.ProjectId));
+  if not ScriptLoaded then
+    LogMsg('Producao carregada. ' + ErrMsg)
+  else if (Length(FBoards) = 0) and (Length(FScriptScenes) > 0) then
+    LogMsg('Cenas do roteiro carregadas. Para criar os quadros, clique em Etapa 1: Gerar Storyboard.')
+  else
+    LogMsg('Producao carregada em MBoard.');
+end;
+
+function TMboardMainForm.ScriptFilePath: string;
+begin
+  if (FScriptProj.ProjectFilePath = '') or (FScriptRevId = '') then Exit('');
+  Result := ExtractFilePath(FScriptProj.ProjectFilePath) + 'revisions' + PathDelim +
+    FScriptRevId + PathDelim + 'scripts' + PathDelim + 'roteiro.json';
+end;
+
+function TMboardMainForm.ReadScriptScenes(out Scenes: TScriptScenes;
+  out ErrMsg: string): Boolean;
+var
+  Path, Content: string;
+  Data, SceneData: TJSONData;
+  Items: TJSONArray;
+  Item: TJSONObject;
+  I, Count: Integer;
+begin
+  Result := False;
+  Scenes := nil;
+  Path := ScriptFilePath;
+  ErrMsg := 'Roteiro nao encontrado em MScript @ ' + FScriptRevId + '.';
+  if (Path = '') or (not ReadTextFileUtf8(Path, Content)) then Exit;
+
+  ErrMsg := 'Nao foi possivel ler as cenas do roteiro de MScript @ ' + FScriptRevId + '.';
+  try
+    Data := GetJSON(Content);
+  except
+    on E: EParserError do Exit;
+  end;
+  try
+    if not (Data is TJSONObject) then Exit;
+    SceneData := TJSONObject(Data).Find('scenes');
+    if not (SceneData is TJSONArray) then Exit;
+    Items := TJSONArray(SceneData);
+    SetLength(Scenes, Items.Count);
+    Count := 0;
+    for I := 0 to Items.Count - 1 do
+    begin
+      if not (Items.Items[I] is TJSONObject) then Continue;
+      Item := TJSONObject(Items.Items[I]);
+      Scenes[Count].SceneId := Item.Get('scene_id', '');
+      if Scenes[Count].SceneId = '' then Continue;
+      Scenes[Count].OrderIdx := Item.Get('sequence', I + 1);
+      Scenes[Count].Heading := Item.Get('heading', '');
+      Scenes[Count].DurationSec := Item.Get('estimated_duration', 30);
+      Scenes[Count].DialogueText := Item.Get('dialogue_text', '');
+      Scenes[Count].ActionText := Item.Get('action', '');
+      Scenes[Count].DirectionNotes := Item.Get('direction_notes', Scenes[Count].ActionText);
+      Scenes[Count].Location := Item.Get('location_ref', '');
+      Scenes[Count].TimeOfDay := Item.Get('time_of_day', '');
+      Scenes[Count].Mood := Item.Get('mood', '');
+      Inc(Count);
+    end;
+    SetLength(Scenes, Count);
+    ErrMsg := '';
+    Result := True;
+  finally
+    Data.Free;
+  end;
 end;
 
 procedure TMboardMainForm.LoadBoardsFromRevision(const RevId: string);
@@ -434,98 +534,309 @@ begin
   end;
 end;
 
-procedure TMboardMainForm.OnGenerateFromSourcesClick(Sender: TObject);
+function TMboardMainForm.ReadVisualEntities(const Rev: TMmpRevisionInfo): TJSONObject;
 var
-  ScriptPath, Content, BaseRevDir, QuadDir, OpenRel, CloseRel, Resp, Err: string;
+  Path, Content: string;
   Data: TJSONData;
-  Obj, SItem: TJSONObject;
-  Arr: TJSONArray;
-  I: Integer;
+  Artifact: TMmpArtifactRef;
 begin
-  if not FProd.Loaded then
-  begin
-    MessageDlg('Abra uma producao primeiro.', mtWarning, [mbOK], 0);
-    Exit;
-  end;
-  ScriptPath := ExtractFileDir(FScriptProj.ProjectFilePath) + PathDelim + 'revisions' +
-    PathDelim + FScriptRevId + PathDelim + 'scripts' + PathDelim + 'roteiro.json';
-  if not FileExists(ScriptPath) then
-  begin
-    MessageDlg('Roteiro nao encontrado em MScript @ ' + FScriptRevId, mtWarning, [mbOK], 0);
-    Exit;
-  end;
-  if not ReadTextFileUtf8(ScriptPath, Content) then Exit;
-  Data := GetJSON(Content);
-  if not (Data is TJSONObject) then begin Data.Free; Exit; end;
-  Obj := TJSONObject(Data);
-  try
-    if not (Obj.Find('scenes') is TJSONArray) then Exit;
-    Arr := TJSONArray(Obj.Find('scenes'));
-    SetLength(FBoards, Arr.Count);
-    { quadros novos vao para o rascunho; a revisao publicada nao e reescrita }
-    BaseRevDir := MmpDraftDir(FProjectDir);
-    QuadDir := BaseRevDir + PathDelim + 'images' + PathDelim + 'quadros';
-    ForceDirectories(QuadDir);
-
-    for I := 0 to Arr.Count - 1 do
+  Result := nil;
+  Path := ExtractFilePath(Rev.ManifestPath) + 'indexes' + PathDelim + 'entities.json';
+  for Artifact in Rev.Artifacts do
+    if SameText(NormalizeRelPath(Artifact.Uri), 'indexes/entities.json') and
+       (Artifact.ResolvedPath <> '') then
     begin
-      if not (Arr.Items[I] is TJSONObject) then Continue;
-      SItem := TJSONObject(Arr.Items[I]);
-      FBoards[I].BoardId := GenerateMmpId('brd');
-      FBoards[I].SceneId := SItem.Get('scene_id', '');
-      FBoards[I].OrderIdx := SItem.Get('sequence', I + 1);
-      FBoards[I].Heading := SItem.Get('heading', '');
-      FBoards[I].DurationSec := SItem.Get('estimated_duration', 30);
-      FBoards[I].DialogueText := SItem.Get('dialogue_text', '');
-      FBoards[I].DirectionNotes := SItem.Get('action', '');
-      FBoards[I].Status := 'generated';
+      Path := Artifact.ResolvedPath;
+      Break;
+    end;
+  if not FileExists(Path) then Exit;
+  if not ReadTextFileUtf8(Path, Content) then
+    raise Exception.Create('Nao foi possivel ler o indice de imagens do MVisual.');
+  Data := GetJSON(Content);
+  if (Data is TJSONObject) and (TJSONObject(Data).Find('entities') is TJSONArray) then
+    Exit(TJSONObject(Data));
+  Data.Free;
+  raise Exception.Create('Indice de imagens do MVisual invalido.');
+end;
 
-      if FAi.IsConfigured and (I = 0) then
+function TMboardMainForm.BuildSceneReferenceSheet(const SceneId: string;
+  const VisualRev: TMmpRevisionInfo; Entities: TJSONArray;
+  const OutputFile: string; out ReferenceNotes: string): Boolean;
+const
+  ViewKeys: array[0..3] of string = ('front_uri', 'back_uri', 'right_uri', 'left_uri');
+  ViewNames: array[0..3] of string = ('frente', 'costas', 'direita', 'esquerda');
+var
+  Files: TStringList;
+  EntityData: TJSONEnum;
+  Entity: TJSONObject;
+  Artifact: TMmpArtifactRef;
+  Id, SceneIds, EntityName, Kind: string;
+  Picture: TPicture;
+  Bitmap: TBitmap;
+  Png: TPortableNetworkGraphic;
+  I, J, Columns, Rows, CellSize, X, Y, W, H: Integer;
+  Scale: Double;
+
+  procedure AddReference(const RelUri, Caption: string);
+  var
+    FileName: string;
+    Ref: TMmpArtifactRef;
+  begin
+    if RelUri = '' then Exit;
+    if not IsSafeRelativePath(RelUri) then
+      raise Exception.Create('Caminho de referencia visual invalido.');
+    FileName := ExtractFilePath(VisualRev.ManifestPath) +
+      StringReplace(NormalizeRelPath(RelUri), '/', PathDelim, [rfReplaceAll]);
+    for Ref in VisualRev.Artifacts do
+      if SameText(NormalizeRelPath(Ref.Uri), NormalizeRelPath(RelUri)) and
+         (Ref.ResolvedPath <> '') then
       begin
-        if FAi.Ask('Gere uma orientacao curta de enquadramento de camera.',
-          FBoards[I].Heading + ': ' + FBoards[I].DirectionNotes, Resp, Err) then
-          FBoards[I].DirectionNotes := FBoards[I].DirectionNotes + LineEnding + '[IA] ' + Resp;
+        FileName := Ref.ResolvedPath;
+        Break;
       end;
+    if not FileExists(FileName) then
+      raise Exception.Create('Referencia visual ausente: ' + RelUri);
+    if Files.IndexOf(FileName) >= 0 then Exit;
+    Files.Add(FileName);
+    ReferenceNotes := ReferenceNotes + LineEnding + IntToStr(Files.Count) + '. ' + Caption;
+  end;
 
-      FBoards[I].OpeningAssetId := GenerateMmpId('a_qopen');
-      FBoards[I].ClosingAssetId := GenerateMmpId('a_qclose');
-      CloseRel := 'images/quadros/' + FBoards[I].SceneId + '_close.bmp';
-      { a IA de imagem devolve PNG: a extensao precisa refletir o formato real,
-        senao o TImage nao abre o arquivo e o manifesto registra MIME errado }
-      OpenRel := 'images/quadros/' + FBoards[I].SceneId + '_open.png';
-      if not FAi.GenerateImage('Storyboard inicial: ' + FBoards[I].Heading + ' - ' +
-        FBoards[I].DirectionNotes,
-        BaseRevDir + PathDelim + StringReplace(OpenRel, '/', PathDelim, [rfReplaceAll]), Err) then
+begin
+  ReferenceNotes := '';
+  Files := TStringList.Create;
+  try
+    if Entities <> nil then
+      for EntityData in Entities do
       begin
-        OpenRel := 'images/quadros/' + FBoards[I].SceneId + '_open.bmp';
-        SavePlaceholderBitmap(BaseRevDir + PathDelim + StringReplace(OpenRel, '/', PathDelim, [rfReplaceAll]),
-          FBoards[I].Heading + ' [INICIO]', FBoards[I].DirectionNotes,
-          'Asset: ' + FBoards[I].OpeningAssetId, $00383044);
+        if not (EntityData.Value is TJSONObject) then Continue;
+        Entity := TJSONObject(EntityData.Value);
+        SceneIds := Entity.Get('scenes_csv', '');
+        for Id in SceneIds.Split([',']) do
+        begin
+          if not SameText(Trim(Id), SceneId) then Continue;
+          EntityName := Entity.Get('name', Entity.Get('entity_id', ''));
+          Kind := Entity.Get('kind', '');
+          for J := Low(ViewKeys) to High(ViewKeys) do
+            AddReference(Entity.Get(ViewKeys[J], ''),
+              EntityName + ' (' + Kind + ', ' + ViewNames[J] + ')');
+          Break;
+        end;
       end;
-      FBoards[I].OpeningUri := OpenRel;
-      FBoards[I].ClosingUri := CloseRel;
-      SavePlaceholderBitmap(BaseRevDir + PathDelim + StringReplace(CloseRel, '/', PathDelim, [rfReplaceAll]),
-        FBoards[I].Heading + ' [FIM]', FBoards[I].DialogueText,
-        'Asset: ' + FBoards[I].ClosingAssetId, $002C3D34);
+    for Artifact in VisualRev.Artifacts do
+      if SameText(Artifact.SceneId, SceneId) and
+         (Pos('image/', LowerCase(Artifact.MimeType)) = 1) then
+        AddReference(Artifact.Uri, 'Referencia de cena ' + ExtractFileName(Artifact.Uri));
 
-      SetLength(FBoards[I].Segments, 1);
-      FBoards[I].Segments[0].SegmentId := GenerateMmpId('sg');
-      FBoards[I].Segments[0].OrderIdx := 1;
-      FBoards[I].Segments[0].DurationSec := FBoards[I].DurationSec;
-      FBoards[I].Segments[0].OpeningAssetId := FBoards[I].OpeningAssetId;
-      FBoards[I].Segments[0].OpeningUri := OpenRel;
-      FBoards[I].Segments[0].ClosingAssetId := FBoards[I].ClosingAssetId;
-      FBoards[I].Segments[0].ClosingUri := CloseRel;
-      FBoards[I].Segments[0].DialogueText := FBoards[I].DialogueText;
-      FBoards[I].Segments[0].NotesText := FBoards[I].DirectionNotes;
+    Result := Files.Count > 0;
+    if not Result then Exit;
+    Columns := Ceil(Sqrt(Files.Count));
+    Rows := (Files.Count + Columns - 1) div Columns;
+    CellSize := Min(260, 2048 div Max(Columns, Rows));
+    Picture := TPicture.Create;
+    Bitmap := TBitmap.Create;
+    Png := TPortableNetworkGraphic.Create;
+    try
+      Bitmap.SetSize(Columns * CellSize, Rows * CellSize);
+      Bitmap.Canvas.Brush.Color := clWhite;
+      Bitmap.Canvas.FillRect(0, 0, Bitmap.Width, Bitmap.Height);
+      for I := 0 to Files.Count - 1 do
+      begin
+        Picture.LoadFromFile(Files[I]);
+        if (Picture.Width = 0) or (Picture.Height = 0) then
+          raise Exception.Create('Referencia visual vazia: ' + ExtractFileName(Files[I]));
+        Scale := Min((CellSize - 12) / Picture.Width, (CellSize - 28) / Picture.Height);
+        W := Max(1, Trunc(Picture.Width * Scale));
+        H := Max(1, Trunc(Picture.Height * Scale));
+        X := (I mod Columns) * CellSize;
+        Y := (I div Columns) * CellSize;
+        Bitmap.Canvas.TextOut(X + 6, Y + 4, IntToStr(I + 1));
+        Inc(X, (CellSize - W) div 2);
+        Inc(Y, 22 + (CellSize - 28 - H) div 2);
+        Bitmap.Canvas.StretchDraw(Types.Rect(X, Y, X + W, Y + H), Picture.Graphic);
+      end;
+      Png.Assign(Bitmap);
+      Png.SaveToFile(OutputFile);
+    finally
+      Png.Free;
+      Bitmap.Free;
+      Picture.Free;
     end;
   finally
-    Obj.Free;
+    Files.Free;
+  end;
+end;
+
+procedure TMboardMainForm.GenerateSceneImage(const Scene: TScriptScene;
+  const VisualRev: TMmpRevisionInfo; Entities: TJSONArray);
+var
+  Board, PreviousBoard: TSceneBoard;
+  Index, LastSegment: Integer;
+  FrameId, RelUri, OutputFile, SheetFile, ReferenceNotes, Prompt, Err: string;
+  IsNew, HasReferences, Saved: Boolean;
+  Image: TPortableNetworkGraphic;
+begin
+  Board := Default(TSceneBoard);
+  Index := 0;
+  while (Index < Length(FBoards)) and not SameText(FBoards[Index].SceneId, Scene.SceneId) do
+    Inc(Index);
+  IsNew := Index = Length(FBoards);
+  if IsNew then
+  begin
+    Board.BoardId := GenerateMmpId('brd');
+    Board.SceneId := Scene.SceneId;
+    Board.OrderIdx := Scene.OrderIdx;
+    Board.Heading := Scene.Heading;
+    Board.DurationSec := Scene.DurationSec;
+    Board.DialogueText := Scene.DialogueText;
+    Board.DirectionNotes := Scene.DirectionNotes;
+  end
+  else
+    Board := FBoards[Index];
+
+  FrameId := GenerateMmpId('a_scene');
+  RelUri := 'images/quadros/' + FrameId + '.png';
+  OutputFile := MmpDraftFilePath(FProjectDir, RelUri);
+  if not ForceDirectories(ExtractFileDir(OutputFile)) then
+    raise Exception.Create('Nao foi possivel criar a pasta de quadros.');
+  SheetFile := OutputFile + '.referencias.png';
+  Saved := False;
+  try
+    HasReferences := BuildSceneReferenceSheet(Scene.SceneId, VisualRev, Entities,
+      SheetFile, ReferenceNotes);
+    if not HasReferences then SheetFile := '';
+    Prompt := 'Crie uma unica imagem cinematografica de storyboard para a cena abaixo. ' +
+      'Mostre o momento que melhor representa a acao e o sentido das falas. ' +
+      'Componha um unico quadro, sem grade, legendas, baloes de fala ou texto sobreposto.' + LineEnding +
+      'Cena: ' + Board.Heading + LineEnding +
+      'Local: ' + Scene.Location + LineEnding +
+      'Horario: ' + Scene.TimeOfDay + LineEnding +
+      'Clima: ' + Scene.Mood + LineEnding +
+      'Acao do roteiro: ' + Scene.ActionText + LineEnding +
+      'Falas: ' + Board.DialogueText + LineEnding +
+      'Orientacoes de ambiente e camera: ' + Board.DirectionNotes;
+    if HasReferences then
+      Prompt := Prompt + LineEnding +
+        'Use a prancha numerada como referencia de personagens, figurinos, objetos e cenarios. ' +
+        'Preserve a identidade visual das referencias aplicaveis e componha a cena, sem copiar a prancha.' +
+        ReferenceNotes;
+    if not FAi.GenerateImage(Prompt, OutputFile, Err, '', 0, 0, SheetFile, HasReferences) then
+      raise Exception.Create(Err);
+
+    Image := TPortableNetworkGraphic.Create;
+    try
+      Image.LoadFromFile(OutputFile);
+      if Image.Empty then raise Exception.Create('O provedor retornou uma imagem vazia.');
+    finally
+      Image.Free;
+    end;
+
+    Board.OpeningAssetId := FrameId;
+    Board.ClosingAssetId := FrameId;
+    Board.OpeningUri := RelUri;
+    Board.ClosingUri := RelUri;
+    if not SameText(Board.Status, 'edited') then Board.Status := 'generated';
+    Board.Segments := Copy(Board.Segments);
+    if Length(Board.Segments) = 0 then
+    begin
+      SetLength(Board.Segments, 1);
+      Board.Segments[0].SegmentId := GenerateMmpId('sg');
+      Board.Segments[0].OrderIdx := 1;
+      Board.Segments[0].DurationSec := Board.DurationSec;
+      Board.Segments[0].DialogueText := Board.DialogueText;
+      Board.Segments[0].NotesText := Board.DirectionNotes;
+    end;
+    LastSegment := High(Board.Segments);
+    Board.Segments[0].OpeningAssetId := FrameId;
+    Board.Segments[0].OpeningUri := RelUri;
+    Board.Segments[LastSegment].ClosingAssetId := FrameId;
+    Board.Segments[LastSegment].ClosingUri := RelUri;
+
+    if IsNew then
+      SetLength(FBoards, Index + 1)
+    else
+      PreviousBoard := FBoards[Index];
+    FBoards[Index] := Board;
+    try
+      Saved := SaveBoardsDraft;
+      if not Saved then raise Exception.Create('Nao foi possivel salvar o rascunho.');
+    finally
+      if not Saved then
+      begin
+        if IsNew then SetLength(FBoards, Index)
+        else FBoards[Index] := PreviousBoard;
+      end;
+    end;
+  finally
+    if SheetFile <> '' then DeleteFile(SheetFile);
+    if not Saved then DeleteFile(OutputFile);
+  end;
+end;
+
+procedure TMboardMainForm.OnGenerateFromSourcesClick(Sender: TObject);
+var
+  Err, FirstError: string;
+  Scenes: TScriptScenes;
+  VisualRev: TMmpRevisionInfo;
+  VisualIndex: TJSONObject;
+  Entities: TJSONArray;
+  I, Generated: Integer;
+  PreviousCursor: TCursor;
+begin
+  if not FProd.Loaded then Exit;
+  if not ReadScriptScenes(Scenes, Err) then
+  begin
+    Notify(Err, mtWarning);
+    Exit;
+  end;
+  if Length(Scenes) = 0 then
+  begin
+    Notify('O roteiro nao contem cenas para gerar.', mtInformation);
+    Exit;
   end;
 
-  SaveBoardsDraft;
+  VisualIndex := nil;
+  Entities := nil;
+  Generated := 0;
+  FirstError := '';
+  PreviousCursor := Screen.Cursor;
+  Screen.Cursor := crHourGlass;
+  try
+    try
+      if FindRevisionInProject(FVisualProj, FVisualRevId, VisualRev) then
+      begin
+        VisualIndex := ReadVisualEntities(VisualRev);
+        if VisualIndex <> nil then Entities := TJSONArray(VisualIndex.Find('entities'));
+      end;
+      FScriptScenes := Scenes;
+      for I := 0 to High(Scenes) do
+      begin
+        FStatusLabel.Caption := Format('Gerando imagem %d de %d: %s',
+          [I + 1, Length(Scenes), Scenes[I].Heading]);
+        FStatusLabel.Repaint;
+        try
+          GenerateSceneImage(Scenes[I], VisualRev, Entities);
+          Inc(Generated);
+        except
+          on E: Exception do
+          begin
+            Err := Scenes[I].Heading + ': ' + E.Message;
+            if FirstError = '' then FirstError := Err;
+            LogMsg('Falha ao gerar imagem de ' + Err);
+          end;
+        end;
+      end;
+    except
+      on E: Exception do FirstError := E.Message;
+    end;
+  finally
+    VisualIndex.Free;
+    Screen.Cursor := PreviousCursor;
+  end;
+
   RefreshBoardsGrid;
-  LogMsg('Etapa 1: Storyboard gerado para ' + IntToStr(Length(FBoards)) + ' cenas (aguardando revisao).');
+  Err := Format('Imagens geradas para %d de %d cenas.', [Generated, Length(Scenes)]);
+  LogMsg(Err);
+  if FirstError <> '' then Notify(Err + LineEnding + FirstError, mtWarning);
 end;
 
 procedure TMboardMainForm.OnSubdivideClick(Sender: TObject);
@@ -588,58 +899,173 @@ begin
   LogMsg('Cena subdividida em ' + IntToStr(N) + ' segmentos com continuidade exata por asset_id.');
 end;
 
-procedure TMboardMainForm.RefreshBoardsGrid;
+procedure TMboardMainForm.RefreshBoardsGrid(KeepSelection: Boolean);
 var
-  I, Row: Integer;
+  UsedBoards: array of Boolean;
+  I, J, Row, BoardIndex, SelectedRow, RowCount: Integer;
+  PreviousSceneId, PreviousBoardId, SceneId, Heading, Duration, Segments, Status,
+    BoardId: string;
 begin
-  if Length(FBoards) = 0 then
+  PreviousSceneId := '';
+  PreviousBoardId := '';
+  if KeepSelection and (FBoardsGrid.Row > 0) then
   begin
-    FBoardsGrid.RowCount := 2;
-    for I := 0 to FBoardsGrid.ColCount - 1 do FBoardsGrid.Cells[I, 1] := '';
-    FSelectedBoard := -1;
-    RefreshSelectedBoard;
-    Exit;
+    PreviousSceneId := FBoardsGrid.Cells[0, FBoardsGrid.Row];
+    PreviousBoardId := FBoardsGrid.Cells[5, FBoardsGrid.Row];
   end;
-  FBoardsGrid.RowCount := Length(FBoards) + 1;
-  for I := 0 to High(FBoards) do
+
+  { Primeiro as cenas do roteiro, mesmo sem storyboard. Quadros de outras
+    revisoes do roteiro continuam acessiveis ao abrir um storyboard existente. }
+  SetLength(UsedBoards, Length(FBoards));
+  SetLength(FBoardIndexByRow, Length(FScriptScenes) + Length(FBoards));
+  for I := 0 to High(FScriptScenes) do
   begin
-    Row := I + 1;
-    FBoardsGrid.Cells[0, Row] := FBoards[I].BoardId;
-    FBoardsGrid.Cells[1, Row] := FBoards[I].SceneId;
-    FBoardsGrid.Cells[2, Row] := FBoards[I].Heading;
-    FBoardsGrid.Cells[3, Row] := IntToStr(FBoards[I].DurationSec);
-    FBoardsGrid.Cells[4, Row] := IntToStr(Length(FBoards[I].Segments));
-    FBoardsGrid.Cells[5, Row] := FBoards[I].Status;
+    FBoardIndexByRow[I] := -1;
+    for J := 0 to High(FBoards) do
+      if (not UsedBoards[J]) and SameText(FScriptScenes[I].SceneId, FBoards[J].SceneId) then
+      begin
+        FBoardIndexByRow[I] := J;
+        UsedBoards[J] := True;
+        Break;
+      end;
   end;
-  if (FSelectedBoard < 0) or (FSelectedBoard > High(FBoards)) then FSelectedBoard := 0;
-  FBoardsGrid.Row := FSelectedBoard + 1;
-  RefreshSelectedBoard;
+  RowCount := Length(FScriptScenes);
+  for J := 0 to High(FBoards) do
+    if not UsedBoards[J] then
+    begin
+      FBoardIndexByRow[RowCount] := J;
+      Inc(RowCount);
+    end;
+  SetLength(FBoardIndexByRow, RowCount);
+
+  FBoardsGrid.OnSelection := nil;
+  FBoardsGrid.BeginUpdate;
+  try
+    if RowCount = 0 then
+    begin
+      FBoardsGrid.RowCount := 2;
+      for I := 0 to FBoardsGrid.ColCount - 1 do FBoardsGrid.Cells[I, 1] := '';
+    end
+    else
+      FBoardsGrid.RowCount := RowCount + 1;
+    SelectedRow := 0;
+    for I := 0 to High(FBoardIndexByRow) do
+    begin
+      Row := I + 1;
+      BoardIndex := FBoardIndexByRow[I];
+      if BoardIndex >= 0 then
+      begin
+        SceneId := FBoards[BoardIndex].SceneId;
+        Heading := FBoards[BoardIndex].Heading;
+        Duration := IntToStr(FBoards[BoardIndex].DurationSec);
+        Segments := IntToStr(Length(FBoards[BoardIndex].Segments));
+        Status := FBoards[BoardIndex].Status;
+        BoardId := FBoards[BoardIndex].BoardId;
+      end
+      else
+      begin
+        SceneId := FScriptScenes[I].SceneId;
+        Heading := FScriptScenes[I].Heading;
+        Duration := IntToStr(FScriptScenes[I].DurationSec);
+        Segments := '';
+        Status := 'A gerar';
+        BoardId := '';
+      end;
+      FBoardsGrid.Cells[0, Row] := SceneId;
+      FBoardsGrid.Cells[1, Row] := Heading;
+      FBoardsGrid.Cells[2, Row] := Duration;
+      FBoardsGrid.Cells[3, Row] := Segments;
+      FBoardsGrid.Cells[4, Row] := Status;
+      FBoardsGrid.Cells[5, Row] := BoardId;
+      if ((PreviousBoardId <> '') and SameText(BoardId, PreviousBoardId)) or
+         ((PreviousSceneId <> '') and SameText(SceneId, PreviousSceneId) and
+          (SelectedRow = 0)) then
+        SelectedRow := Row;
+    end;
+    if SelectedRow = 0 then SelectedRow := 1;
+    FBoardsGrid.Row := SelectedRow;
+  finally
+    FBoardsGrid.EndUpdate;
+    FBoardsGrid.OnSelection := @OnBoardsGridSelection;
+  end;
+  RefreshSelectedBoard(FBoardsGrid.Row);
 end;
 
-procedure TMboardMainForm.RefreshSelectedBoard;
+procedure TMboardMainForm.RefreshSelectedBoard(SceneRow: Integer);
 var
-  P1, P2, RevDir: string;
-begin
-  FOpenImg.Picture := nil;
-  FCloseImg.Picture := nil;
-  if (FSelectedBoard < 0) or (FSelectedBoard > High(FBoards)) then
-  begin
-    RefreshSegmentsGrid;
-    Exit;
-  end;
-  FDurEdit.Text := IntToStr(FBoards[FSelectedBoard].DurationSec);
-  FDialogueMemo.Text := FBoards[FSelectedBoard].DialogueText;
-  FNotesMemo.Text := FBoards[FSelectedBoard].DirectionNotes;
+  SceneIndex: Integer;
+  HasBoard, SharedFrame: Boolean;
 
-  RevDir := '';
-  P1 := MmpResolveDraftOrRevisionFile(FProjectDir, FCurrentRevId, FBoards[FSelectedBoard].OpeningUri);
-  P2 := MmpResolveDraftOrRevisionFile(FProjectDir, FCurrentRevId, FBoards[FSelectedBoard].ClosingUri);
-  try
-    if (P1 <> '') and FileExists(P1) then FOpenImg.Picture.LoadFromFile(P1);
-    if (P2 <> '') and FileExists(P2) then FCloseImg.Picture.LoadFromFile(P2);
-  except
-    on E: Exception do
-      LogMsg('Nao foi possivel exibir o quadro: ' + E.Message);
+  procedure LoadFrame(Image: TImage; FrameLabel: TLabel; const RelUri: string);
+  var
+    Path: string;
+  begin
+    Path := MmpResolveDraftOrRevisionFile(FProjectDir, FCurrentRevId, RelUri);
+    if Path <> '' then
+    begin
+      try
+        Image.Picture.LoadFromFile(Path);
+        Exit;
+      except
+        on E: Exception do
+        begin
+          Image.Picture.Clear;
+          LogMsg('Nao foi possivel exibir o quadro: ' + E.Message);
+        end;
+      end;
+    end;
+    FrameLabel.Caption := FrameLabel.Caption + ' (indisponivel)';
+  end;
+
+begin
+  SceneIndex := SceneRow - 1;
+  FSelectedBoard := -1;
+  if (SceneIndex >= 0) and (SceneIndex <= High(FBoardIndexByRow)) then
+    FSelectedBoard := FBoardIndexByRow[SceneIndex];
+  HasBoard := FSelectedBoard >= 0;
+
+  FBtnSubdiv.Enabled := HasBoard;
+  FBtnApprove.Enabled := HasBoard;
+  FBtnApply.Enabled := HasBoard;
+  FDurEdit.ReadOnly := not HasBoard;
+  FDialogueMemo.ReadOnly := not HasBoard;
+  FNotesMemo.ReadOnly := not HasBoard;
+  FOpenImg.Picture.Clear;
+  FCloseImg.Picture.Clear;
+  FOpenImg.Width := 280;
+  FOpenFrameLabel.Caption := 'Quadro inicial';
+  FCloseFrameLabel.Caption := 'Quadro final';
+
+  if HasBoard then
+  begin
+    FDurEdit.Text := IntToStr(FBoards[FSelectedBoard].DurationSec);
+    FDialogueMemo.Text := FBoards[FSelectedBoard].DialogueText;
+    FNotesMemo.Text := FBoards[FSelectedBoard].DirectionNotes;
+    SharedFrame := (FBoards[FSelectedBoard].OpeningUri <> '') and
+      SameText(FBoards[FSelectedBoard].OpeningUri, FBoards[FSelectedBoard].ClosingUri);
+    if SharedFrame then
+    begin
+      FOpenFrameLabel.Caption := 'Imagem da cena';
+      FCloseFrameLabel.Caption := '';
+      FOpenImg.Width := 576;
+    end;
+    LoadFrame(FOpenImg, FOpenFrameLabel, FBoards[FSelectedBoard].OpeningUri);
+    if not SharedFrame then
+      LoadFrame(FCloseImg, FCloseFrameLabel, FBoards[FSelectedBoard].ClosingUri);
+  end
+  else if (SceneIndex >= 0) and (SceneIndex <= High(FScriptScenes)) then
+  begin
+    FDurEdit.Text := IntToStr(FScriptScenes[SceneIndex].DurationSec);
+    FDialogueMemo.Text := FScriptScenes[SceneIndex].DialogueText;
+    FNotesMemo.Text := FScriptScenes[SceneIndex].DirectionNotes;
+    FOpenFrameLabel.Caption := 'Imagem da cena (a gerar)';
+    FCloseFrameLabel.Caption := '';
+  end
+  else
+  begin
+    FDurEdit.Clear;
+    FDialogueMemo.Clear;
+    FNotesMemo.Clear;
   end;
   RefreshSegmentsGrid;
 end;
@@ -790,7 +1216,9 @@ begin
   for I := 0 to High(FBoards) do
   begin
     CopyAndAddFrame(FBoards[I].OpeningAssetId, FBoards[I].SceneId, '', FBoards[I].OpeningUri, FBoards[I].Status);
-    CopyAndAddFrame(FBoards[I].ClosingAssetId, FBoards[I].SceneId, '', FBoards[I].ClosingUri, FBoards[I].Status);
+    if (FBoards[I].ClosingAssetId <> FBoards[I].OpeningAssetId) or
+       (FBoards[I].ClosingUri <> FBoards[I].OpeningUri) then
+      CopyAndAddFrame(FBoards[I].ClosingAssetId, FBoards[I].SceneId, '', FBoards[I].ClosingUri, FBoards[I].Status);
     for J := 0 to High(FBoards[I].Segments) do
       if (J < High(FBoards[I].Segments)) then
         CopyAndAddFrame(FBoards[I].Segments[J].ClosingAssetId, FBoards[I].SceneId,
@@ -866,9 +1294,8 @@ begin
   Result := 0;
   OpsJson := '';
   AffectedCsv := '';
-  ScriptPath := ExtractFileDir(FScriptProj.ProjectFilePath) + PathDelim + 'revisions' +
-    PathDelim + FScriptRevId + PathDelim + 'scripts' + PathDelim + 'roteiro.json';
-  if not ReadTextFileUtf8(ScriptPath, Content) then Exit;
+  ScriptPath := ScriptFilePath;
+  if (ScriptPath = '') or (not ReadTextFileUtf8(ScriptPath, Content)) then Exit;
   try
     Data := GetJSON(Content);
   except
@@ -940,22 +1367,6 @@ begin
   finally
     Ops.Free;
     Obj.Free;
-  end;
-end;
-
-procedure TMboardMainForm.OnOpenProdClick(Sender: TObject);
-var
-  D: TOpenDialog;
-begin
-  D := TOpenDialog.Create(Self);
-  try
-    D.Title := 'Abrir production.json';
-    D.Filter := 'MaurinMovie (production.json)|production.json';
-    D.Options := [ofFileMustExist, ofPathMustExist];
-    if D.Execute then
-      LoadProductionAndRevision(ExtractFileDir(D.FileName), '', '');
-  finally
-    D.Free;
   end;
 end;
 
@@ -1055,10 +1466,10 @@ begin
     MessageDlg(Msg, Kind, [mbOK], 0);
 end;
 
-procedure TMboardMainForm.SaveBoardsDraft;
+function TMboardMainForm.SaveBoardsDraft: Boolean;
 begin
-  if not FProd.Loaded then Exit;
-  AtomicWriteTextFile(MmpDraftFilePath(FProjectDir, 'storyboard/scenes.json'), BoardsToJson, False);
+  Result := FProd.Loaded and
+    AtomicWriteTextFile(MmpDraftFilePath(FProjectDir, 'storyboard/scenes.json'), BoardsToJson);
 end;
 
 { Relê a producao para enxergar revisoes publicadas por outros programas
@@ -1316,11 +1727,7 @@ end;
 
 procedure TMboardMainForm.OnBoardsGridSelection(Sender: TObject; aCol, aRow: Integer);
 begin
-  if (aRow >= 1) and (aRow <= Length(FBoards)) then
-  begin
-    FSelectedBoard := aRow - 1;
-    RefreshSelectedBoard;
-  end;
+  RefreshSelectedBoard(aRow);
 end;
 
 end.

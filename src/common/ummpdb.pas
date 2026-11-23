@@ -252,7 +252,7 @@ begin
   begin
     Candidate := Candidates[I];
     if Candidate = '' then Continue;
-    if I <= 2 {$IFDEF WINDOWS}or (I = 4){$ENDIF} then
+    if (I <= 2) {$IFDEF WINDOWS}or (I = 4){$ENDIF} then
     begin
       if not FileExists(Candidate) then Continue;
     end;

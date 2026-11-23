@@ -55,7 +55,7 @@ type
     function GenerateImage(const Prompt, OutputFile: string;
       out ErrorMsg: string; const NegativePrompt: string = '';
       WidthPx: Integer = 0; HeightPx: Integer = 0;
-      const SourceImage: string = ''): Boolean;
+      const SourceImage: string = ''; RequireSourceImage: Boolean = False): Boolean;
 
     // Som: Fala (TTS), Clonagem de Voz e Efeitos Sonoros (SFX) / Trilha
     function SynthesizeSpeech(const Text, OutputFile: string;
@@ -464,7 +464,7 @@ end;
 
 function TMmpAiBridge.GenerateImage(const Prompt, OutputFile: string;
   out ErrorMsg: string; const NegativePrompt: string; WidthPx,
-  HeightPx: Integer; const SourceImage: string): Boolean;
+  HeightPx: Integer; const SourceImage: string; RequireSourceImage: Boolean): Boolean;
 const
   OpenAIImgFallbacks: array[0..3] of string = (
     'gpt-image-1-mini', 'gpt-image-1.5', 'chatgpt-image-latest', 'gpt-image-2'
@@ -494,6 +494,7 @@ begin
   FImage.Token := FSettings.ResolveSecret(Prov.SecretRef);
   FImage.NegativePrompt := NegativePrompt;
   FImage.SourceImage := SourceImage;
+  FImage.RequireSourceImage := RequireSourceImage;
   if WidthPx > 0 then FImage.Width := WidthPx else if Prov.Width > 0 then FImage.Width := Prov.Width else FImage.Width := 1024;
   if HeightPx > 0 then FImage.Height := HeightPx else if Prov.Height > 0 then FImage.Height := Prov.Height else FImage.Height := 1024;
 
